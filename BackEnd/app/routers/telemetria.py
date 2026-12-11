@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from sqlmodel import Session, select, desc
 import csv
@@ -15,7 +15,7 @@ def receber_dados_sensores(dados_entrada: DadoHorta, session: Session = Depends(
     horta_existe = session.get(Horta, dados_entrada.horta_id)
     if not horta_existe:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Horta com ID {dados_entrada.horta_id} não encontrada no sistema.")
-    
+
     session.add(dados_entrada)
     session.commit()
     session.refresh(dados_entrada)
@@ -41,7 +41,7 @@ def obter_historico_telemetria(horta_id: int, limite: int = 20, session: Session
 
     statement = (select(DadoHorta).where(DadoHorta.horta_id == horta_id).order_by(desc(DadoHorta.data_hora)).limit(limite))
     historico = session.exec(statement).all()
-    
+
     return historico
 
 @router.get("/atual/{horta_id}")
@@ -52,13 +52,13 @@ def obter_telemetria_atual(horta_id: int, session: Session = Depends(get_session
 
     statement = select(DadoHorta).where(DadoHorta.horta_id == horta_id).order_by(desc(DadoHorta.data_hora)).limit(1)
     ultimo_dado = session.exec(statement).first()
-    
+
     if not ultimo_dado:
         return {"status": "SEM_DADOS", "mensagens": ["Nenhum dado encontrado para esta horta."]}
 
     alertas = []
     perfil = getattr(horta_existe, "perfil", None)
-    
+
     if perfil:
         if ultimo_dado.umidade_solo < perfil.umidade_solo_min:
             alertas.append(f"💧 Solo seco para {perfil.nome}! Regue imediatamente.")
@@ -70,7 +70,7 @@ def obter_telemetria_atual(horta_id: int, session: Session = Depends(get_session
             alertas.append("🍂 Ar muito seco para este cultivo.")
     else:
         alertas.append("Perfil de planta não registrado.")
-        
+
 
     # Se a IA do Edge marcou anomalia
     if ultimo_dado.status_anomalia:
@@ -88,47 +88,86 @@ def obter_telemetria_atual(horta_id: int, session: Session = Depends(get_session
     }
 
 @router.get("/exportar/{horta_id}")
-def exportar_relatorio_csv(horta_id: int, session: Session = Depends(get_session)):
+def exportar_relatorio_csv(
+    horta_id: int,
+    limite: int = Query(default=50000, ge=1, le=200000),
+    session: Session = Depends(get_session),
+):
+    """
+    Exporta as leituras mais recentes da horta em CSV.
+
+    O limite evita carregar a tabela inteira na memória (e segurar o lock de
+    leitura do SQLite por muito tempo, o que bloqueia as gravações dos sensores).
+    Uso: /telemetria/exportar/1?limite=100000
+    """
     horta_existe = session.get(Horta, horta_id)
     if not horta_existe:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Horta não encontrada.")
 
-    statement = select(DadoHorta).where(DadoHorta.horta_id == horta_id).order_by(desc(DadoHorta.data_hora))
-    historico = session.exec(statement).all()
+    # Seleciona só as colunas necessárias (mais leve do que objetos ORM completos)
+    statement = (
+        select(
+            DadoHorta.data_hora,
+            DadoHorta.temperatura,
+            DadoHorta.umidade_ar,
+            DadoHorta.umidade_solo,
+            DadoHorta.luz,
+            DadoHorta.status_anomalia,
+            DadoHorta.causa_raiz,
+        )
+        .where(DadoHorta.horta_id == horta_id)
+        .order_by(desc(DadoHorta.data_hora))
+        .limit(limite)
+    )
+    linhas = session.exec(statement).all()
 
-    output = io.StringIO()
-    writer = csv.writer(output, delimiter=';')
-
-    # Cabeçalho enriquecido com as colunas da IA
-    writer.writerow([
-        "Data e Hora", 
-        "Temperatura (°C)", 
-        "Umidade do Ar (%)", 
-        "Umidade do Solo (%)", 
-        "Luminosidade", 
-        "Status Anomalia (IA)", 
-        "Causa Raiz (SHAP)"
-    ])
-
-    for dado in historico:
-        data_formatada = dado.data_hora.strftime("%d/%m/%Y %H:%M:%S") if hasattr(dado.data_hora, 'strftime') else dado.data_hora
-        
-        writer.writerow([
-            data_formatada,
-            dado.temperatura,
-            dado.umidade_ar,
-            dado.umidade_solo,
-            dado.luz,
-            "SIM" if dado.status_anomalia else "NÃO",
-            dado.causa_raiz
-        ])
-
-    output.seek(0)
     nome_ficheiro = f"relatorio_{horta_existe.nome.lower().replace(' ', '_')}.csv"
 
+    def gerar_csv():
+        buffer = io.StringIO()
+        writer = csv.writer(buffer, delimiter=';')
+
+        def descarregar():
+            # Entrega o que está no buffer e esvazia para o próximo bloco
+            pedaco = buffer.getvalue().encode('utf-8')
+            buffer.seek(0)
+            buffer.truncate(0)
+            return pedaco
+
+        buffer.write('\ufeff')  # BOM, para o Excel reconhecer UTF-8
+
+        # Cabeçalho enriquecido com as colunas da IA
+        writer.writerow([
+            "Data e Hora",
+            "Temperatura (°C)",
+            "Umidade do Ar (%)",
+            "Umidade do Solo (%)",
+            "Luminosidade",
+            "Status Anomalia (IA)",
+            "Causa Raiz (SHAP)"
+        ])
+
+        for i, (data_hora, temperatura, umidade_ar, umidade_solo, luz, status_anomalia, causa_raiz) in enumerate(linhas, start=1):
+            data_formatada = data_hora.strftime("%d/%m/%Y %H:%M:%S") if hasattr(data_hora, 'strftime') else data_hora
+
+            writer.writerow([
+                data_formatada,
+                temperatura,
+                umidade_ar,
+                umidade_solo,
+                luz,
+                "SIM" if status_anomalia else "NÃO",
+                causa_raiz
+            ])
+
+            if i % 2000 == 0:
+                yield descarregar()
+
+        yield descarregar()
+
     return StreamingResponse(
-        io.BytesIO(output.getvalue().encode('utf-8-sig')), 
-        media_type="text/csv", 
+        gerar_csv(),
+        media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f"attachment; filename={nome_ficheiro}"}
     )
 
@@ -150,7 +189,7 @@ def obter_historico_anomalias(horta_id: int, limite: int = 100, session: Session
         .order_by(desc(DadoHorta.data_hora))
         .limit(limite)
     )
-    
+
     anomalias = session.exec(statement).all()
-    
+
     return anomalias
