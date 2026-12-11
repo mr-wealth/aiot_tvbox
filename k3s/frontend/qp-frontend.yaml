@@ -6,7 +6,7 @@ metadata:
   labels:
     app: qp-frontend
 spec:
-  replicas: 1
+  replicas: 2
   selector:
     matchLabels:
       app: qp-frontend
@@ -15,9 +15,21 @@ spec:
       labels:
         app: qp-frontend
     spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchExpressions:
+                - key: app
+                  operator: In
+                  values:
+                  - qp-frontend
+              topologyKey: kubernetes.io/hostname
       containers:
       - name: frontend
-        image: 100.82.49.5:30500/qp_frontend:latest
+        image: 100.82.49.5:30500/qp-frontend:v5
         imagePullPolicy: IfNotPresent
         ports:
         - containerPort: 80
